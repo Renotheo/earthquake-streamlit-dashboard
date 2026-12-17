@@ -9,6 +9,28 @@ st.title("🌍 Global Earthquake Monitoring Dashboard")
 st.caption("Pipeline: USGS API → PySpark (Google Colab) → Supabase PostgreSQL → Streamlit Cloud")
 
 
+def categorize_magnitude(m):
+    if pd.isna(m):
+        return "Unknown"
+    if m < 3.0:
+        return "Minor"
+    if m < 4.0:
+        return "Light"
+    if m < 5.0:
+        return "Moderate"
+    return "Strong"
+
+
+def categorize_depth(d):
+    if pd.isna(d):
+        return "Unknown"
+    if d < 70:
+        return "Shallow"
+    if d <= 300:
+        return "Intermediate"
+    return "Deep"
+
+
 @st.cache_resource
 def get_engine():
     cfg = st.secrets["database"]
@@ -36,10 +58,13 @@ def load_data():
             text("SELECT * FROM public.earthquakes_summary ORDER BY total_events DESC"),
             conn,
         )
-        df_depth_summary = pd.read_sql(
-            text("SELECT * FROM public.earthquakes_depth_summary ORDER BY total_events DESC"),
-            conn,
-        )
+        try:
+            df_depth_summary = pd.read_sql(
+                text("SELECT * FROM public.earthquakes_depth_summary ORDER BY total_events DESC"),
+                conn,
+            )
+        except Exception:
+            df_depth_summary = pd.DataFrame()
     return df_clean, df_summary, df_depth_summary
 
 
@@ -48,12 +73,29 @@ if st.button("🔄 Refresh Data from Supabase"):
 
 df_clean, df_summary, df_depth_summary = load_data()
 
+# Pengaman: buat magnitude_category jika tidak ada di tabel earthquakes_clean
+if "magnitude_category" not in df_clean.columns:
+    df_clean["magnitude_category"] = df_clean["magnitude"].apply(categorize_magnitude)
+
+# Pengaman: buat/isi depth_category jika belum ada atau masih kosong (NULL)
+depth_col = "depth_km" if "depth_km" in df_clean.columns else ("depth" if "depth" in df_clean.columns else None)
+if depth_col and ("depth_category" not in df_clean.columns or df_clean["depth_category"].isna().all()):
+    df_clean["depth_category"] = df_clean[depth_col].apply(categorize_depth)
+
+# Pengaman: hitung ringkasan kedalaman otomatis jika tabel earthquakes_depth_summary kosong
+if df_depth_summary.empty and "depth_category" in df_clean.columns and not df_clean.empty:
+    df_depth_summary = (
+        df_clean.groupby("depth_category", as_index=False)
+        .agg(total_events=("magnitude", "count"), avg_magnitude=("magnitude", "mean"))
+        .sort_values("total_events", ascending=False)
+    )
+    df_depth_summary["avg_magnitude"] = df_depth_summary["avg_magnitude"].round(2)
+
 # Filter sidebar
 st.sidebar.header("Filter Data")
 min_mag = st.sidebar.slider("Minimum Magnitude", 0.0, 8.0, 2.0, 0.5)
 search_place = st.sidebar.text_input("Search Location (e.g., Alaska, Japan)")
 
-# Filter kategori magnitudo (Tugas Individu)
 available_categories = sorted(df_clean["magnitude_category"].dropna().unique().tolist())
 selected_categories = st.sidebar.multiselect(
     "Magnitude Category",
@@ -80,47 +122,54 @@ c4.metric("Tsunami Alerts", int(filtered["tsunami"].fillna(0).sum()) if len(filt
 col_left, col_right = st.columns([1, 1.3])
 with col_left:
     st.subheader("Events by Magnitude Category")
-    fig_bar = px.bar(
-        df_summary,
-        x="magnitude_category",
-        y="total_events",
-        color="magnitude_category",
-        text="total_events",
-    )
-    st.plotly_chart(fig_bar, use_container_width=True)
+    if not df_summary.empty:
+        fig_bar = px.bar(
+            df_summary,
+            x="magnitude_category",
+            y="total_events",
+            color="magnitude_category",
+            text="total_events",
+        )
+        st.plotly_chart(fig_bar, use_container_width=True)
+    else:
+        st.info("Belum ada data pada tabel earthquakes_summary.")
 
 with col_right:
     st.subheader("Earthquake Epicenter Map")
     if len(filtered) > 0:
         st.map(filtered.rename(columns={"latitude": "lat", "longitude": "lon"}))
+    else:
+        st.info("Tidak ada titik gempa untuk filter saat ini.")
 
 # Grafik Distribusi Kedalaman (Tugas Individu)
 st.subheader("Earthquake Distribution by Depth Category")
-col_d1, col_d2 = st.columns(2)
+if not df_depth_summary.empty:
+    col_d1, col_d2 = st.columns(2)
+    with col_d1:
+        fig_depth_count = px.bar(
+            df_depth_summary,
+            x="depth_category",
+            y="total_events",
+            color="depth_category",
+            text="total_events",
+            title="Total Events per Depth Category",
+            labels={"depth_category": "Depth Category", "total_events": "Total Events"},
+        )
+        st.plotly_chart(fig_depth_count, use_container_width=True)
 
-with col_d1:
-    fig_depth_count = px.bar(
-        df_depth_summary,
-        x="depth_category",
-        y="total_events",
-        color="depth_category",
-        text="total_events",
-        title="Total Events per Depth Category",
-        labels={"depth_category": "Depth Category", "total_events": "Total Events"},
-    )
-    st.plotly_chart(fig_depth_count, use_container_width=True)
-
-with col_d2:
-    fig_depth_mag = px.bar(
-        df_depth_summary,
-        x="depth_category",
-        y="avg_magnitude",
-        color="depth_category",
-        text="avg_magnitude",
-        title="Average Magnitude per Depth Category",
-        labels={"depth_category": "Depth Category", "avg_magnitude": "Average Magnitude"},
-    )
-    st.plotly_chart(fig_depth_mag, use_container_width=True)
+    with col_d2:
+        fig_depth_mag = px.bar(
+            df_depth_summary,
+            x="depth_category",
+            y="avg_magnitude",
+            color="depth_category",
+            text="avg_magnitude",
+            title="Average Magnitude per Depth Category",
+            labels={"depth_category": "Depth Category", "avg_magnitude": "Average Magnitude"},
+        )
+        st.plotly_chart(fig_depth_mag, use_container_width=True)
+else:
+    st.info("Belum ada data distribusi kedalaman.")
 
 st.subheader("Cleaned Earthquake Records")
 st.dataframe(filtered, use_container_width=True)
